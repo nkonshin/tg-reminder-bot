@@ -1,5 +1,6 @@
 import logging
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
@@ -10,6 +11,7 @@ from src.monitor import media, notify
 from src.monitor.store import MonitorStore
 
 log = logging.getLogger(__name__)
+_health_user = ContextVar("health_user", default=0)
 
 
 @dataclass
@@ -30,10 +32,16 @@ def _isolated(handler):
     one bad business update must not take the whole bot down."""
     @wraps(handler)
     async def wrapper(*args, **kwargs):
+        token = _health_user.set(0)
         try:
             await handler(*args, **kwargs)
         except Exception:
-            log.exception("monitor handler %s failed", handler.__name__)
+            kind = {"on_edited_business_message": "edit",
+                    "on_deleted_business_messages": "delete"}.get(handler.__name__, "capture")
+            log.exception("monitor handler %s failed", handler.__name__,
+                          extra={"health_user": _health_user.get(), "health_kind": kind})
+        finally:
+            _health_user.reset(token)
     return wrapper
 
 
@@ -45,6 +53,7 @@ async def _active_owner(deps: MonitorDeps, business_connection_id: str):
     owner = await deps.store.get_owner(business_connection_id)
     if owner is None or not owner.is_enabled or not owner.monitor_enabled:
         return None
+    _health_user.set(owner.owner_user_id)
     return owner
 
 
@@ -176,7 +185,8 @@ async def notify_owner(deps: MonitorDeps, owner, text: str, file_rel_path=None) 
                 if os.path.exists(path):
                     await deps.bot.send_document(chat_id, notify.as_document(path))
         except Exception:
-            log.warning("could not deliver a monitor notification", exc_info=True)
+            log.warning("could not deliver a monitor notification", exc_info=True,
+                        extra={"health_user": chat_id, "health_kind": "notify"})
     return delivered
 
 

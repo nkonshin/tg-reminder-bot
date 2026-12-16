@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 
@@ -8,6 +9,8 @@ from src.config import Config
 from src.db import Database
 from src.flow import Deps, run_scheduler
 from src.handlers import router
+from src.handlers_health import router as health_router
+from src.health import Health
 from src.handlers_monitor import router as monitor_router
 from src.monitor.capture import MonitorDeps
 from src.monitor.retention import run_sweeper
@@ -41,13 +44,20 @@ async def main() -> None:
     await monitor_store.init()
     monitor = MonitorDeps(bot=bot, store=monitor_store, cfg=cfg)
 
+    health = Health(Path(cfg.db_path).with_name("health.sqlite3"), cfg)
+    logging.getLogger().addHandler(health.handler)
+    await health.tick(bot)
+    bot.session.middleware.register(health.polling)
     dp = Dispatcher()
+    dp["health"] = health
     dp["deps"] = deps
     dp["monitor"] = monitor
     dp.include_router(monitor_router)   # first: it filters adm: callbacks
+    dp.include_router(health_router)
     dp.include_router(router)
 
     background_tasks = _start_background_tasks(deps, monitor, cfg)
+    background_tasks.append(asyncio.create_task(health.heartbeat(bot)))
     try:
         log.info("starting polling")
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
@@ -55,6 +65,8 @@ async def main() -> None:
         for task in background_tasks:
             task.cancel()
         await asyncio.gather(*background_tasks, return_exceptions=True)
+        logging.getLogger().removeHandler(health.handler)
+        await health.tick(bot)
         await bot.session.close()
 
 
