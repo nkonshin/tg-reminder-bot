@@ -1,8 +1,12 @@
 import asyncio
+import json
 import logging
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.types import RichMessage
+from pydantic import ValidationError
 
 from src.calendar_client import CalendarClient
 from src.config import Config
@@ -17,6 +21,23 @@ from src.monitor.retention import run_sweeper
 from src.monitor.store import MonitorStore
 
 log = logging.getLogger(__name__)
+
+
+def _compatible_message(obj):
+    # Telegram may add rich blocks before aiogram supports them. Keep the
+    # rest of the message and the entire update batch available to handlers.
+    rich = obj.get("rich_message")
+    if isinstance(rich, dict):
+        try:
+            RichMessage.model_validate(rich)
+        except ValidationError:
+            obj.pop("rich_message")
+            log.warning("Skipped unsupported rich formatting in Telegram response")
+    return obj
+
+
+def telegram_loads(content):
+    return json.loads(content, object_hook=_compatible_message)
 
 
 def _start_background_tasks(deps: Deps, monitor: MonitorDeps, cfg: Config) -> list:
@@ -37,7 +58,7 @@ async def main() -> None:
     cfg = Config()
     db = Database(cfg.db_path)
     await db.init()
-    bot = Bot(cfg.bot_token)
+    bot = Bot(cfg.bot_token, session=AiohttpSession(json_loads=telegram_loads))
     deps = Deps(bot=bot, db=db, cal=CalendarClient(cfg), cfg=cfg)
 
     monitor_store = MonitorStore(cfg.db_path)
