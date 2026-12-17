@@ -69,7 +69,7 @@ async def test_polling_recovers_once_and_first_run_is_silent(tmp_path, monkeypat
     health = Health(tmp_path / "health.sqlite3", CFG)
     bot = AsyncMock()
     request = AsyncMock(side_effect=[[], RuntimeError(), RuntimeError(), [], []])
-    clock = SimpleNamespace(time=lambda: 1000)
+    clock = SimpleNamespace(time=lambda: 1000, monotonic=lambda: 1000)
     monkeypatch.setattr(module, "time", clock)
     await health.tick(bot)
     await health.polling(request, bot, GetUpdates())
@@ -140,3 +140,29 @@ async def test_real_capture_errors_are_scoped(tmp_path):
             ("delete", 100), ("notify", 100)]
     finally:
         logger.removeHandler(health.handler)
+
+
+async def test_repeats_wait_for_polling_and_callback_backlog(tmp_path, monkeypatch):
+    from aiogram.methods import GetUpdates
+    from src import health as module
+    import pytest
+
+    health = Health(tmp_path / "health.sqlite3", CFG)
+    clock = SimpleNamespace(time=lambda: 1000, monotonic=lambda: 1000)
+    monkeypatch.setattr(module, "time", clock)
+    request = AsyncMock(side_effect=[[], RuntimeError(), [1, 2], []])
+    bot = AsyncMock()
+    assert not health.can_repeat()
+    await health.polling(request, bot, GetUpdates())
+    clock.monotonic = lambda: 1040
+    assert health.can_repeat()
+    with pytest.raises(RuntimeError):
+        await health.polling(request, bot, GetUpdates())
+    assert not health.can_repeat()
+    await health.polling(request, bot, GetUpdates(limit=2))
+    clock.monotonic = lambda: 1100
+    assert not health.can_repeat()
+    await health.polling(request, bot, GetUpdates())
+    assert not health.can_repeat()
+    clock.monotonic = lambda: 1131
+    assert health.can_repeat()

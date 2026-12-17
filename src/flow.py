@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
@@ -40,6 +41,7 @@ class Deps:
     # Per-reminder rate limit for "this row keeps raising an unexpected
     # exception in the scheduler" admin alerts — see _alert_row_error.
     row_error_alerts: dict = field(default_factory=dict)
+    can_repeat: Callable[[], bool] = lambda: True
 
 
 def local_tz(cfg: Config) -> ZoneInfo:
@@ -246,10 +248,14 @@ async def on_callback(data: str, deps: Deps, now: datetime) -> str:
     parts = data.split(":")
     action, rid = parts[0], int(parts[1])
     r = await deps.db.get(rid)
+    if action == "done":
+        log.info("Done callback received for reminder %s, status=%s",
+                 rid, r.status if r else "missing")
     if r is None or r.status not in ACTION_STATES.get(action, set()):
         return texts.stale_callback_text()
     if action == "done":
         await deps.db.set_status(rid, "confirmed")
+        log.info("Reminder %s confirmed", rid)
         return texts.toast_done()
     if action == "cancel":
         # set_status runs inside the same lock as the delete so a concurrent
@@ -360,8 +366,7 @@ async def _ping(r, deps: Deps, now: datetime) -> None:
         if not _is_permanent_delivery_failure(e):
             return
         failures = await deps.db.record_delivery_failure(r.id)
-        if failures >= deps.cfg.max_delivery_failures:
-            await deps.db.set_status(r.id, "expired")
+        if failures >= deps.cfg.max_delivery_failures and await deps.db.expire_pending(r):
             await notify_admin(deps, texts.undeliverable_admin_text(r.title, failures))
         return
     await deps.db.record_ping(r.id, now)
@@ -375,11 +380,16 @@ async def _process_due_reminder(r, deps: Deps, now: datetime) -> None:
         return
     if now - from_iso(r.last_ping_at) < timedelta(minutes=deps.cfg.reping_minutes):
         return
+    if not deps.can_repeat():
+        return
     if r.pings_sent >= 1 + deps.cfg.max_repings:
-        await deps.db.set_status(r.id, "expired")
+        if not await deps.db.expire_pending(r):
+            return
         await notify_admin(deps, texts.expired_admin_text(r.title, r.pings_sent))
     else:
-        await _ping(r, deps, now)
+        current = await deps.db.get(r.id)
+        if current and current.status == "pending" and current.last_ping_at == r.last_ping_at:
+            await _ping(current, deps, now)
 
 
 async def scheduler_tick(deps: Deps, now: datetime) -> None:

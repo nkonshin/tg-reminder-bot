@@ -428,3 +428,31 @@ async def test_cancel_during_calendar_repair_does_not_create_an_orphaned_event(d
     assert r.status == "cancelled"
     assert deps.cal.deleted == [original_uid]  # only cancel's delete, nothing else
     assert deps.cal.created == []  # the repair must not have created a new event
+
+
+async def test_polling_outage_preserves_first_ping_and_pauses_repeats(deps):
+    await make(deps)
+    deps.can_repeat = lambda: False
+    await scheduler_tick(deps, DUE)
+    await scheduler_tick(deps, DUE + timedelta(hours=1))
+    assert len(deps.bot.sent) == 1
+    deps.cfg.max_repings = 0
+    await scheduler_tick(deps, DUE + timedelta(hours=2))
+    assert (await deps.db.get(1)).status == "pending"
+    assert len(deps.bot.sent) == 1
+    await on_callback("done:1", deps, DUE + timedelta(hours=3))
+    deps.can_repeat = lambda: True
+    await scheduler_tick(deps, DUE + timedelta(hours=4))
+    assert (await deps.db.get(1)).status == "confirmed"
+    assert len(deps.bot.sent) == 1
+
+
+async def test_stale_expiry_cannot_overwrite_done(deps):
+    await make(deps)
+    await scheduler_tick(deps, DUE)
+    deps.cfg.max_repings = 0
+    stale = await deps.db.get(1)
+    await on_callback("done:1", deps, DUE)
+    await flow._process_due_reminder(stale, deps, DUE + timedelta(hours=1))
+    assert (await deps.db.get(1)).status == "confirmed"
+    assert len(deps.bot.sent) == 1

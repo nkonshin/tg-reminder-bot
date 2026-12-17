@@ -128,6 +128,16 @@ class Database:
     async def get(self, rid: int) -> "Reminder | None":
         return await self._row(f"SELECT {COLS} FROM reminders WHERE id=?", (rid,))
 
+    async def expire_pending(self, reminder: Reminder) -> bool:
+        """Only expire the same pending cycle the scheduler observed."""
+        async with aiosqlite.connect(self.path) as c:
+            cur = await c.execute(
+                "UPDATE reminders SET status='expired' WHERE id=? AND status='pending' "
+                "AND due_at=? AND last_ping_at IS ? AND pings_sent=?",
+                (reminder.id, reminder.due_at, reminder.last_ping_at, reminder.pings_sent))
+            await c.commit()
+            return cur.rowcount == 1
+
     async def set_status(self, rid: int, status: str) -> None:
         await self._exec("UPDATE reminders SET status=? WHERE id=?", (status, rid))
 

@@ -66,6 +66,7 @@ async def main() -> None:
     monitor = MonitorDeps(bot=bot, store=monitor_store, cfg=cfg)
 
     health = Health(Path(cfg.db_path).with_name("health.sqlite3"), cfg)
+    deps.can_repeat = health.can_repeat
     logging.getLogger().addHandler(health.handler)
     await health.tick(bot)
     bot.session.middleware.register(health.polling)

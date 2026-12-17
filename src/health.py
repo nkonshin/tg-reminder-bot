@@ -57,6 +57,7 @@ class Health:
         self.lock = asyncio.Lock()
         self.starting = True
         self.ready = None
+        self.resume_at = None
         self.handler = ErrorLog(self)
 
     def emit(self, record):
@@ -130,17 +131,27 @@ class Health:
         except Exception:
             log.exception("Health journal unavailable")
 
+    def can_repeat(self):
+        return self.resume_at is not None and time.monotonic() >= self.resume_at
+
     async def polling(self, make_request, bot, method):
         if not isinstance(method, GetUpdates):
             return await make_request(bot, method)
         try:
             result = await make_request(bot, method)
         except Exception:
+            self.resume_at = None
             if self.ready is not False:
                 await self.tick(bot, False)
             raise
         if self.ready is not True:
             await self.tick(bot, True)
+        # A full batch can mean more callbacks are waiting. Allow dispatched
+        # handlers a grace period after catch-up before evaluating timeouts.
+        if len(result) >= (method.limit or 100):
+            self.resume_at = None
+        elif self.resume_at is None:
+            self.resume_at = time.monotonic() + 30
         return result
 
     async def heartbeat(self, bot):
